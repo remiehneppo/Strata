@@ -10,7 +10,7 @@ debugging and are kept in `terminal/data/settings-register.json`.
 A number or a word is set like any environment variable, for example `STRATA_KVA=1`. In the Terminal, `strata launch --set NAME=value`
 puts it in the model's run configuration.
 
-## Switches you can turn on (799)
+## Switches you can turn on (806)
 
 Off unless you set them. The last column says where each one is described.
 
@@ -154,6 +154,9 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_GFX12_RING` | on / off | AMD | [DETAILS.md](DETAILS.md) |
 | `STRATA_GFX906_ATTN_QUERY_SWIZZLE` | on / off | AMD | [AMD_HIP.md](AMD_HIP.md), [README.md](bench-results/2026-10-08-gfx906-qsa-query-swizzle/README.md) |
 | `STRATA_GFX906_ATTN_REDUCE12` | on / off | AMD | [AMD_HIP.md](AMD_HIP.md) |
+| `STRATA_GFX906_PATTN_FDOT2` | on / off | AMD | [AMD_HIP.md](AMD_HIP.md) |
+| `STRATA_GFX906_Q8_PACKED_WAVE` | on / off | AMD | [AMD_HIP.md](AMD_HIP.md) |
+| `STRATA_GFX906_TOPK_WIDE` | on / off | AMD | [AMD_HIP.md](AMD_HIP.md) |
 | `STRATA_GREEN_PREFILL_MIN_TOKENS` | number | NVIDIA | [BATCHING.md](BATCHING.md) |
 | `STRATA_GREEN_PREFILL_SMS` | number | NVIDIA | [BATCHING.md](BATCHING.md) |
 | `STRATA_GRID_PAD` | on / off | AMD | [AMD_HIP.md](AMD_HIP.md) |
@@ -205,6 +208,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_HIP_MMVQ_IL` | number | NVIDIA and AMD | - |
 | `STRATA_HIP_RDNA2_MOE` | on / off | AMD | - |
 | `STRATA_HIP_ROUTER_OLD` | on / off | NVIDIA and AMD, Intel Arc | [AMD_HIP.md](AMD_HIP.md) |
+| `STRATA_HIP_SWIGLU_FUSED` | on / off | AMD, Intel Arc | [AMD_HIP.md](AMD_HIP.md) |
 | `STRATA_HIP_WMMA_MIN_Q` | number | AMD | [AMD_HIP.md](AMD_HIP.md) |
 | `STRATA_HOST_CORE` | on / off | NVIDIA and AMD, Intel Arc | [DETAILS.md](DETAILS.md) |
 | `STRATA_HOST_UNCACHED` | on / off | Intel Arc | - |
@@ -462,6 +466,9 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_METAL_TOPK_SPLIT_MIN` | number | Mac | - |
 | `STRATA_METAL_TRACE` | on / off | Mac | [MAC.md](MAC.md) |
 | `STRATA_METAL_WIRE_ARENA` | number | Mac | [MAC.md](MAC.md) |
+| `STRATA_MI50_HC_BF16` | on / off | AMD | [AMD_HIP.md](AMD_HIP.md) |
+| `STRATA_MI50_TRIM_GGUF` | on / off | AMD | [AMD_HIP.md](AMD_HIP.md) |
+| `STRATA_MI50_W4S8` | on / off | AMD | [AMD_HIP.md](AMD_HIP.md) |
 | `STRATA_MIRROR_DROP_CACHE` | on / off | Intel Arc | [INTEL.md](INTEL.md) |
 | `STRATA_MIRROR_MIB` | number | Intel Arc | [INTEL.md](INTEL.md), [INTEL_ARC.md](INTEL_ARC.md), [README.md](bench-results/2026-10-04-community-2x-arc-pro-b60/README.md) |
 | `STRATA_MMQ_GROUP_SORT` | text | NVIDIA and AMD | - |
@@ -494,8 +501,8 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_NV_Q4_EXACT` | on / off | NVIDIA and AMD | - |
 | `STRATA_OWNED_PRICE` | on / off | NVIDIA and AMD, Intel Arc | [DETAILS.md](DETAILS.md), [INTEL.md](INTEL.md) |
 | `STRATA_PARK_ASYNC` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
-| `STRATA_PARK_COPY_THREADS` | number | NVIDIA and AMD | - |
-| `STRATA_PARK_HOST_MEMCPY` | on / off | NVIDIA and AMD | - |
+| `STRATA_PARK_COPY_THREADS` | number | NVIDIA and AMD | [AMD_HIP.md](AMD_HIP.md) |
+| `STRATA_PARK_HOST_MEMCPY` | on / off | NVIDIA and AMD | [AMD_HIP.md](AMD_HIP.md) |
 | `STRATA_PARK_TRACE` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
 | `STRATA_PARK_VRAM_MIB` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
 | `STRATA_PARTIAL_PIN` | number | NVIDIA and AMD, Intel Arc | [UNSLOTH_Q4.md](UNSLOTH_Q4.md) |

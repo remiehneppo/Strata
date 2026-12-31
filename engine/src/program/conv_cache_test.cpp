@@ -121,6 +121,21 @@ int main() {
         check(eviction_victim(st.data(), st.size(), 6, t4) == 1, "the root is never the victim, tail flag or not");
         check(eviction_victim(st.data(), st.size(), 6, nullptr) == 1, "no tail flags: the plain policy");
     }
+    {   // A full six-slot chain on the 258598-token prompt. The edit changes the last user turn.
+        using strata::program::conv_cache::stale_tail;
+        const int64_t lens[] = {18333, 197589, 213885, 230181, 246477, 256662, 258593};
+        const uint64_t stamps[] = {1, 2, 3, 4, 5, 6, 7};
+        bool tails[7]{};
+        auto victim = [&](int64_t current_tail, const bool* pins = nullptr) {
+            for (int i = 0; i < 7; ++i) tails[i] = stale_tail(lens[i], 256662, current_tail);
+            return eviction_victim(stamps, 7, 6, tails, pins);
+        };
+        check(victim(256662) == 1, "saving the turn keeps the current chunk tail for a near-end edit");
+        check(victim(-1) == 5, "on the next read the unused tail leaves first");
+        const bool pins[] = {false, true, true, true, true, false, false};
+        check(victim(256662, pins) == 5, "the chunk tail cannot displace a pin or the new turn");
+        check(!stale_tail(256662, -1, -1), "no tail marker means ordinary LRU");
+    }
     {   // pin=N: a pinned shared prefix is never the victim, however stale its stamp
         const std::vector<uint64_t> st = {1, 2, 30, 4, 5, 6, 7};
         const bool pin1[7] = {false, true, false, false, false, false, false};

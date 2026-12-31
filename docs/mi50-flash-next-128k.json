@@ -1,0 +1,60 @@
+{
+  "_comment": "Single-user coding-agent config for ISTA-DASLab Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S (flash_next) on AMD Instinct MI50 32GB (gfx906, wave64, 1024 GB/s HBM2) + Xeon E5-2686 v4 (18C/36T Broadwell AVX2) + 62 GiB DDR4 at >128K context.",
+  "_notes": {
+    "fp16_prompt_unsafe": "DO NOT set STRATA_HIP_PROMPT_F16=1 on Qwen3.8-Flash-Next: STRATA_F16_RANGE=1 measured max |x| = 2.17e13 (11M+ overflows >65504) which corrupts output.",
+    "dense_dp4a_removed": "dense_dp4a is disabled on gfx906 (corrupted output on Q3_K_M).",
+    "drafter": "Uses Strata DFlash2-tuned (q4_0-selq4, 324 MiB, 626 MiB VRAM, --spec 6 --draft-conf 0.5); drafting=manual keeps server.py from stripping custom paths.",
+    "anti_loop": "reasoning_loop_recovery=recover + repeat_stop_tokens=64 guard long agent thinking turns without altering normal sampling.",
+    "control_vector": "Preloads Strata's 473 KB refusal-direction projection (layers 4..44) with default OFF (sampling.experimental_speed_projection=false = exact stock output); toggle per-request via API or pass --uncensored to run-mi50.py."
+  },
+  "drafting": "manual",
+  "reasoning_loop_recovery": "recover",
+  "repeat_stop_tokens": 64,
+  "sampling": {
+    "experimental_speed_projection": false
+  },
+  "exe": "build-gfx906/strata",
+  "tokenizer": "/mnt/skhynix/AI/models/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-pack/tokenizer",
+  "args": [
+    "--serve",
+    "--pack", "/mnt/skhynix/AI/models/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-pack",
+    "--native", "/mnt/skhynix/AI/models/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf",
+    "--ple-gguf", "/mnt/skhynix/AI/models/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00002-of-00002.gguf",
+    "--ple-io", "direct",
+    "--expert-profile", "terminal/data/expert-profile.bin",
+    "--expert-cache", "auto",
+    "--resident-experts",
+    "--prefill", "2048",
+    "--max-context", "135168",
+    "--kv", "int8",
+    "--draft", "dflash2",
+    "--draft-model", "/mnt/skhynix/AI/models/ISTA-DASLab/Qwen3.8-Flash-Next-dflash2/qwen3.8-flash-next-dflash2.strata1.q4_0-selq4.pack",
+    "--draft-fallback", "none",
+    "--mtp-draft-vocab", "/mnt/skhynix/AI/models/ISTA-DASLab/Qwen3.8-Flash-Next-dflash2/draft_vocab.bin",
+    "--spec", "6",
+    "--draft-conf", "0.5",
+    "--control-vector-scaled", "terminal/data/experimental-speed-projection/Qwen3.8-Flash-Next-experimental-speed-projection.gguf:1.0",
+    "--control-vector-layer-range", "4", "44",
+    "--cvec-mode", "project",
+    "--cvec-dir", "per-layer",
+    "--pool-workers", "16",
+    "--vram-reserve-mib", "700",
+    "--conversation-cache-mib", "8192"
+  ],
+  "env": {
+    "STRATA_HIP_PROMPT_F16": "0",
+    "STRATA_GFX906_PATTN_FDOT2": "0",
+    "STRATA_SELECT_LONG": "1",
+    "STRATA_TOPK_MULTI": "1",
+    "STRATA_Q8_INPLACE": "1",
+    "STRATA_MMVQ_WAVE_R": "1",
+    "STRATA_MI50_W4S8": "0",
+    "STRATA_SH_STREAM": "0",
+    "STRATA_SCORES_DX": "0",
+    "STRATA_GDN_CHUNK": "0",
+    "STRATA_EXP_MODE": "7",
+    "STRATA_GFX906_TOPK_WIDE": "1",
+    "STRATA_GFX906_Q8_PACKED_WAVE": "1",
+    "STRATA_HIP_SWIGLU_FUSED": "1"
+  }
+}

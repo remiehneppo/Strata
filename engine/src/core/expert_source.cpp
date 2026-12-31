@@ -4926,6 +4926,13 @@ bool FileExpertSource::pin_cache_complement(
     }
 #endif
     std::atomic<int64_t> next_layer{0}, layers_done{0};
+#if defined(__linux__) && defined(STRATA_HIP_GFX906)
+    const char* trim_env = std::getenv("STRATA_MI50_TRIM_GGUF");
+    const bool trim_gguf = pin && direct_.empty() && !role_ptr_.empty() &&
+                           trim_env && std::strcmp(trim_env, "1") == 0;
+    if (trim_gguf)
+        std::fprintf(stderr, "FileExpertSource: releasing mapped GGUF expert pages after each layer copy\n");
+#endif
     std::atomic<uint64_t> copied{0};
     std::atomic<bool> failed{false};
     std::mutex fail_mu;
@@ -4986,7 +4993,13 @@ bool FileExpertSource::pin_cache_complement(
                 return;
             }
 #if !defined(_WIN32)
-            if (role_ptr_.empty()) {   // experts.bin; the GGUF in place leaves its pages to the OS
+#if defined(__linux__) && defined(STRATA_HIP_GFX906)
+            // The mapped GGUF and the pinned complement compete for RAM during
+            // startup. Only advise whole pages of this worker's finished layer.
+            if (trim_gguf)
+                evict_vram_resident_page_cache([layer](int64_t l, int64_t) { return l != layer; });
+#endif
+            if (role_ptr_.empty()) {   // experts.bin
             const uint64_t layer_offset = layer_offsets_[(size_t) layer];
             const uint64_t layer_bytes = blob_bytes * (uint64_t) n_expert_;
             const uint64_t layer_end = layer_offset + layer_bytes;

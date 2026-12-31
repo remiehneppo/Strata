@@ -3606,13 +3606,9 @@ bool scores_early_exit() {
     return on;
 }
 
-#if !defined(__HIPCC__) || !defined(STRATA_HIP_GFX906)
-#define STRATA_SELECT_LONG_BUILT 1
-#else
-#define STRATA_SELECT_LONG_BUILT 0
-#endif
-
-#if STRATA_SELECT_LONG_BUILT
+// The shuffle-free scorer changes FP32 rounding on gfx906. Use the normal
+// scorer there, but keep the independent multi-CTA top-k below.
+#if !defined(STRATA_HIP_GFX906)
 // STRATA_SELECT_LONG (verify.cpp): the long-context decode select, qsa_block_scores_long / qsa_block_topk_long.
 // ---- decode block scores bit for bit block_scores_multi_kernel's, without its shuffles (STRATA_SCORES_DX, default on
 // 6.x, under STRATA_SELECT_LONG).  The multi kernel gives a block to a warp and pays 5 shuffles per head per (block, query) for 4 products per
@@ -3713,6 +3709,7 @@ __global__ void __launch_bounds__(DX_T) block_scores_dx_kernel(const float* __re
     }
 }
 
+#endif
 // ---- the decode top-k over several CTAs per query without clusters (any CUDA card; on sm_6x by default under
 // STRATA_SELECT_LONG).  A decode
 // window's 1-5 queries otherwise run one 1,024-thread CTA each (block_topk_wide_kernel past ~135K cells) on one SM
@@ -3997,7 +3994,6 @@ __global__ void __launch_bounds__(MT_T) block_topk_multi_emit_kernel(const float
       }
     }
 }
-#endif  // STRATA_SELECT_LONG_BUILT
 }  // namespace
 
 bool qsa_block_scores_slots(const float* const* pooled, const float* const* dead, const float* q_idx,
@@ -4285,9 +4281,16 @@ void qsa_block_scores(const ::strata::operations::SelectorOp& dispatch_policy, c
     // The bound is the ACTUAL live extent. A reserved 256K context never enables this by itself.
     // STRATA_HALO_Q4 (exact and fast form): the same kernel on the Strix Halo (gfx1151) from qsa_halo_scores_min() blocks;
     // with the switch off (or another card) halo is false and the condition is the old one.
+#if defined(STRATA_HIP_GFX906)
+    // The MI50 needs more live blocks to fill the card for a small query batch.
+    // Decode does not supply an active count. Never select this from reserved capacity.
+    const int64_t min_blocks = nq >= 256 ? 4097 : nq >= 128 ? 8193 : 16385;
+    if (thread_env == 1 && nq >= 64 && active_blocks >= min_blocks && active_blocks <= max_blocks) {
+#else
     const bool halo = thread_env != 0 && qsa_halo_mode() != 0;
     if (thread_env != 0 && active_blocks >= (halo ? qsa_halo_scores_min() : 16385) && active_blocks <= max_blocks && nq >= 64 &&
         (halo || scores_thread_arch() == 2 || (thread_env == 1 && scores_thread_arch() == 1))) {
+#endif
         static thread_local bool logged = false;
         if (!logged && (thread_env == -1 || dispatch_policy.log_thread)) {
             std::fprintf(stderr, "qsa exact thread: the prompt's block scorer runs as the four-lanes-per-query kernel (nq=%lld active_blocks=%lld "
@@ -5340,6 +5343,24 @@ void qsa_block_topk(const ::strata::operations::SelectorOp& dispatch_policy, con
         if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_topk (w2 hip): %s\n", cudaGetErrorString(e)); std::exit(1); }
         return;
     }
+#if defined(STRATA_HIP_GFX906)
+    // MI50 (gfx906): block_topk_reg_kernel<33>/<66> spill 189/498 VGPRs (432/1120 B/thread scratch).
+    // The MI50 profile opts into the wide kernels.
+    static const bool gfx906_topk_wide = [] {
+        const char* v = std::getenv("STRATA_GFX906_TOPK_WIDE");
+        return v && v[0] == '1' && !v[1];
+    }();
+    if (gfx906_topk_wide) {
+        if (reach >= 4096) {
+            block_topk_wide_v2_kernel<<<(unsigned) nq, W2_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
+        } else {
+            block_topk_wide_kernel<false><<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
+        }
+        const cudaError_t e = cudaGetLastError();
+        if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_topk (gfx906 wide): %s\n", cudaGetErrorString(e)); std::exit(1); }
+        return;
+    }
+#endif
 #endif
     if (reach > fit || (turing_wide && counted && reach > 22528)) {   // past the register kernel's reach, or Turing's band
 #if !defined(__HIPCC__)
@@ -5370,7 +5391,7 @@ static bool legacy_sm70_default_on(int major, int minor) {
 }
 #endif
 
-#if STRATA_SELECT_LONG_BUILT
+#if !defined(STRATA_HIP_GFX906)
 // STRATA_SCORES_DX: 0 off, 1 on for any CUDA/HIP card; unset: on for compute capability 6.x (off on HIP so SELECT_WMMA stays active).
 // `sms`: the device's multiprocessors (the grid: as many CTAs as fit on each).
 static bool scores_dx_device(int& sms) {
@@ -5482,7 +5503,6 @@ static bool qsa_block_scores_dx(const float* pooled, const float* dead, const fl
 }
 #endif
 
-#if STRATA_SELECT_LONG_BUILT
 // STRATA_TOPK_MULTI: 0 off, 1 on for any CUDA/HIP card and capacity; unset: on for HIP (under opt-in STRATA_SELECT_LONG=1) and sm_6x.
 // On HIP qsa_block_topk_long is only entered past verify.cpp's STRATA_SELECT_LONG_AT (default 64K, tunable to 16K), so short
 // contexts already stay on the single-CTA graph; mode 1 ensures multi-CTA runs across 16K-135K (below TK_T*TK_PER = 33,792 blocks)
@@ -5531,22 +5551,14 @@ static bool qsa_block_topk_multi(const float* scores, const int32_t* steps, int6
     if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_topk multi: %s\n", cudaGetErrorString(e)); std::exit(1); }
     return true;
 }
-#endif
 
-// ---- STRATA_SELECT_LONG (verify.cpp, opt-in): the decode select past ~64K cells.  On HIP these are the plain calls;
-// the scratch is never asked for.
+// STRATA_SELECT_LONG (verify.cpp, opt-in): the decode select past ~64K cells.
 int64_t qsa_topk_multi_scratch_ints(int64_t nq) {
-#if STRATA_SELECT_LONG_BUILT
     return (nq < MT_MAXQ ? nq : MT_MAXQ) * (int64_t) MT_Q_INTS;
-#else
-    (void) nq;
-    return 0;
-#endif
 }
 
 void qsa_block_topk_long(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
                          const QsaShapes& s, int32_t* ids, void* stream, int64_t active_blocks, int32_t* multi_scratch) {
-#if STRATA_SELECT_LONG_BUILT
     // several CTAs per query through the caller's scratch (decode calls: no active count, a few queries)
     static const bool old = std::getenv("STRATA_TOPK_OLD") != nullptr;
     if (nq > 0 && multi_scratch != nullptr && !old && active_blocks <= 0 && nq <= MT_MAXQ && s.idx_block == R &&
@@ -5556,15 +5568,12 @@ void qsa_block_topk_long(const float* scores, const int32_t* steps, int64_t nq, 
             qsa_block_topk_multi(scores, steps, nq, max_blocks, cap, ids, stream, multi_scratch))
             return;
     }
-#else
-    (void) multi_scratch;
-#endif
     qsa_block_topk(scores, steps, nq, max_blocks, cap, s, ids, stream, active_blocks);
 }
 
 void qsa_block_scores_long(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
                            int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks) {
-#if STRATA_SELECT_LONG_BUILT
+#if !defined(STRATA_HIP_GFX906)
 #if !defined(__HIPCC__)
     if (nq > 0 && s.idx_dim == IDX_DIM && s.idx_n_head == IDX_HEADS && s.idx_block == R &&
         active_blocks <= 0 && nq <= kScoreMaxGroups && e12_decode::e12_decode_enabled() &&

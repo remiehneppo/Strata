@@ -328,7 +328,7 @@ them in the server config's `env`, or in the shell.
 | --- | --- | --- | --- |
 | `STRATA_HIP_WMMA` | gfx12; gfx11 on request | gfx12 Linux: on with int8 KV. Windows and gfx11: `=1` | QSA prompt attention on the matrix cores. `=0` off; `=auto` takes it for batches of `STRATA_HIP_WMMA_MIN_Q` (64) or more queries, on gfx12 and now also on gfx11 (RX 7000, Strix Halo gfx1151, Radeon 780M); the 64 was measured on the R9700 only. Not bitwise: greedy text can differ from about token 50 on. |
 | `STRATA_PF_FUSED` | gfx12 native IQ packs; integrated gfx11 | gfx12 Linux: on for IQ3_S, IQ3_XXS and Q2_0 gate/up. Integrated gfx11 on Linux (Radeon 780M / 760M gfx1103, 890M / 880M gfx1150, Strix Halo gfx1151): on. IQ2 formats on gfx12, discrete gfx11 and Windows (the Strix Halo on Windows has it in its own set): `=1` | Prompt experts on int8 matrix-core kernels instead of MMQ. `=0` keeps MMQ in a build that has it (the release builds of 0.2.16 and later have none: `=0` there runs the prompt experts on the native int8 kernels, #6251); `STRATA_PF_FUSED_NATIVE=0` keeps MMQ with the flag set. Radeon 780M, Q2_0: prompt x1.30 at 2K tokens and x1.13 at 8K, no change at 300 and 1,000 tokens; forced-token KL against the FP16 path (24 prompts of 2,048 tokens, 64 tokens each) 0.0060 against 0.0054 for MMQ (ratio 1.10, 95% CI 0.93 to 1.37). The 890M / 880M and Strix Halo take it by the same rule and were not run. |
-| `STRATA_SCORES_THREAD` | gfx12, gfx1100 | gfx12: on; gfx1100: `=1` | Exact long-prompt QSA scorer (below). `=0` off. |
+| `STRATA_SCORES_THREAD` | gfx12, gfx1100, gfx906 | gfx12 on by default, gfx1100 and gfx906 opt in with `=1` | Exact long-prompt QSA scorer (below). `=0` off. |
 | `STRATA_SELECT_WMMA=1` | gfx12 | Off | Matrix-core block scorer for the QSA top-k; selects slightly differently |
 | `STRATA_HC_Q8` | gfx12, gfx1151 | On | 8-bit hyper-connection weights; `=0` restores the bf16 read ([below](#strix-halo-8-bit-hyper-connection-weights-default-on-gfx1151)) |
 | `STRATA_GDN_CHUNKED=1` | gfx11 | Off | Chunked prompt GDN (next section) |
@@ -780,18 +780,122 @@ ninja -C build-906 strata
 `--device=/dev/kfd --device=/dev/dri --group-add video --ipc=host --ulimit memlock=-1`; on some boards
 `HSA_OVERRIDE_GFX_VERSION=9.0.6` is needed for the runtime to accept the card.
 
-**What differs from the CUDA build** (each A/B switch restores the CUDA layout, and was checked bitwise against it):
+**What differs in the gfx906 build**
 
 | | gfx906 | Switch |
 | --- | --- | --- |
-| Grouped native experts | Mode 7: signs as `dp4a(g ^ m, u) - dp4a(m, u)`, grids and activations in LDS. IQ formats only (K-quant / Q5_1 / Q8_0 experts take the CUDA layout). | `STRATA_EXP_MODE=2` |
-| MMVQ | One wavefront per row, 64-lane butterfly, no LDS | `STRATA_MMVQ_WAVE=0` |
+| Grouped native experts | Mode 7 uses LDS for supported formats, including Q5_0 and Q5_1 down projections. Rounding can differ from mode 2. | `STRATA_EXP_MODE=2` |
+| SwiGLU and Q8_1 quantization | Fused by default for grouped experts | `STRATA_HIP_SWIGLU_FUSED=0` |
+| MMVQ | One wavefront per row for eligible shapes. Packed Q8_0 uses this layout for 2–8 columns with 2,560 inputs and at least 6,144 outputs. | `STRATA_MMVQ_WAVE=0` |
 | Router top-10 | One wavefront, register argmax | none |
 | Verify-window routing | The window's tokens in one multi-column BF16 projection and one top-k | `STRATA_ROUTE_PER_TOKEN=1` |
 | Hyper-connection read | Norm loads in flight, 8 lanes per row for `up` | `STRATA_GR_FAST=0` |
 | `gr_down_multi`, opt-in | Split along K, about 3% per window; sums in another order | `STRATA_GR_SPLIT=1` |
 | IQ4 table lookup | llama.cpp's `v_perm_b32` sequence | none |
-| QSA prompt attention | The FP32 kernel | none |
+| QSA prompt attention | FP32 by default. The optional kernel uses FP16 dot products with INT8 or K8V4 KV. | `STRATA_GFX906_PATTN_FDOT2=1` |
+| QSA decode selection | The MI50 profile enables multi-CTA top-k from 65,536 cells. The standard scorer stays active even with `STRATA_SCORES_DX=1`. | `STRATA_SELECT_LONG=1` and `STRATA_TOPK_MULTI=1` |
+| Wide top-k | The MI50 profile opts into the wide selection kernels. | `STRATA_GFX906_TOPK_WIDE=1` |
+| Packed Q8 | The MI50 profile uses a wave for wide projections with 2,560 inputs and 2–8 columns. | `STRATA_GFX906_Q8_PACKED_WAVE=1` |
+| Grouped experts | The MI50 profile combines SwiGLU and Q8 quantization where supported. | `STRATA_HIP_SWIGLU_FUSED=1` |
+| GDN prompt recurrence | Optional FP32 scan in groups of 64 tokens. The usual recurrence handles the remaining tokens. | `STRATA_GDN_CHUNK=2` |
+| W4S8 prefill | `auto` selects Q4_K only at T=256, N=640, K=2560 and beta=0. `1` tries all supported shapes of Q4_K, IQ3_S, Q4_0 and Q4_1 with FP16 inputs. | `STRATA_MI50_W4S8=auto` or `1` |
+| Hyper-connection prefill | Optional BF16 projections with FP32 accumulation on MI50. | `STRATA_MI50_HC_BF16=1` |
+
+The [MI50 Flash-Next profile](mi50-flash-next-128k.json) uses local model paths. Adjust them before running it on
+another machine. Keep `STRATA_HIP_PROMPT_F16=0` for Flash-Next because its activations can exceed the FP16 range.
+The profile leaves the experimental attention, GDN scan and W4S8 prefill kernels off.
+
+On the local 32 GiB MI50, `./run-mi50.py` starts Flash-Next at `http://127.0.0.1:8080/v1`.
+The launcher sets a 262,144-token window. With at least 30.5 GiB free VRAM and 52 GiB available RAM,
+it enables the tail checkpoint, expert mode 8, expert prefetch, BF16 hyper-connection kernels and
+DFlash2 Q4 variant 52. It also enables the four-lane QSA scorer for long prompts. The default prefill chunk is 2,048 tokens. Use `--baseline` to turn off these
+automatic optimizations while keeping the same context size. Smaller contexts and the memory-limited
+path keep the source profile's switches. Explicit flags still work.
+
+On Linux the resident 256K preset also sets `STRATA_MI50_TRIM_GGUF=1`. When loading mapped GGUF experts
+into pinned RAM, the engine asks Linux to release the file pages after copying each layer.
+This leaves more RAM for warm-up. Set `STRATA_MI50_TRIM_GGUF=0` to keep the usual file cache behavior.
+
+The resident 256K preset uses eight CPU threads to copy streamed KV data in host memory when saving or
+restoring a conversation. Set `STRATA_PARK_COPY_THREADS` to choose a thread count from 1 to 16.
+Use `STRATA_PARK_HOST_MEMCPY=0 ./run-mi50.py` to disable this path.
+
+For switching between two long chats, the resident 256K preset sets `--conversation-cache-mib 10240`
+and `--conversation-cache-slots 2`. The server runs one request at a time. During a switch, the
+outgoing and incoming snapshots can share the 10 GiB RAM budget. The tokenizer keeps two prompt histories.
+
+Reopen a chat in the client and send its history with the same prompt prefix. Strata matches tokens
+and reads the part after the last matching checkpoint. The server skips parking chats shorter than
+1,024 tokens by default. RAM pressure can limit reuse. Restarting or unloading clears the RAM cache.
+
+For a comparison, start with `./run-mi50.py --baseline`. It clears inherited host copy, HC, prefetch, QSA scorer, GGUF trimming, DFlash2
+variant and rocBLAS table overrides. The three profile switches in the table above for wide top-k,
+packed Q8 and grouped experts stay enabled in both runs. Add one flag to the baseline for each test.
+For example, compare `--baseline` with `--baseline --expert-prefetch`. Restart between runs.
+
+On gfx906 the engine uses the four-lane scorer only with `STRATA_SCORES_THREAD=1`.
+Set `STRATA_SCORES_THREAD=0 ./run-mi50.py` to compare just this change with the same 256K preset.
+The switch uses the live index size. Reserving 256K alone leaves short prompts on the usual path.
+Decode keeps its own scorer.
+
+| Queries in a batch | Minimum live index blocks |
+| --- | ---: |
+| 64–127 | 16,385 |
+| 128–255 | 8,193 |
+| 256 or more | 4,097 |
+
+To check scores and selected IDs on an MI50, add `-DSTRATA_PARITY_GFX1100_QSA_SCORES=ON` to the
+gfx906 CMake configuration. Build `qsa_scores_gfx1100_parity` and run
+`STRATA_SCORES_THREAD=1 STRATA_SCORES_THREAD_TRACE=1 STRATA_GFX906_TOPK_WIDE=1 build-gfx906/qsa_scores_gfx1100_parity --full`.
+The timing lines measure the scorer alone.
+
+For repeated edits near the end of a prompt on one GPU, try
+`./run-mi50.py --host 127.0.0.1 --context 128k --prompt-cache-tail`. This saves one extra checkpoint at an
+existing chunk boundary. This lets the engine reuse earlier tokens when you edit the last turn.
+With the usual LRU policy, saving the turn boundary treats this new checkpoint like any other recent
+checkpoint. On the next request it becomes the first to go if unused. The cache size and pin rules still apply.
+Saving that state takes memory and may slow down the first read. Compare the reused token count and prompt time after editing the last turn.
+
+The launcher also accepts `--fdot2` and `--w4s8-auto` for experiments. Both can change generated tokens.
+Use `--check` to see the selected options without loading the model. Compare attention against the batched
+FP32 path and time W4S8 including the cost of packing the activations and weights.
+
+To test grouped experts on MI50, use `--expert-mode 8` for fused gate, up, SwiGLU and Q8 quantization.
+Mode 9 tests smaller 32-row tiles for IQ2_S, IQ3_S and IQ3_XXS gate and up projections with 2,560 inputs
+and 640 outputs. Use `--expert-mode 7` for the baseline. The switch sets `STRATA_EXP_MODE`.
+
+With DFlash2 enabled, `--draft-q4` selects `STRATA_DF2_GEMM4=52` for signed Q4 dot products
+with kernels sized for 1, 2, 4 or 8 columns. Use `--baseline` alone for the usual DFlash2 path.
+Test each switch separately before combining them. Compare generated token IDs and both prompt and decode times.
+
+On MI50, `--prefill 1024`, `2048` or `4096` sets the maximum chunk size. A larger chunk can leave
+more tokens to read again after a small edit. Check the actual chunk lengths in the engine's `PP` lines.
+
+For long prompts on the 32 GB MI50 with Flash-Next IQ3_S, try `--expert-prefetch` with `--prefill 2048`.
+It sets `STRATA_PREFILL_RING=320` so more experts can move from RAM to VRAM while the GPU computes.
+It also sets `STRATA_I8_DEFER=1` so a skipped expert does not immediately split an INT8 group.
+The larger staging buffer borrows more space from the expert cache during prefill. Check the line
+that says how many cache slots the prompt path borrows. Use `--baseline` alone to disable automatic prefetch.
+
+Use `--hc-bf16` to test the two Flash-Next hyper-connection projections on gfx906. The 10,240 to 320
+projection uses the kernel for 1,536–4,096 tokens and the reverse projection for 512–4,096 tokens.
+Other shapes, padded matrices and products added to an existing result keep the usual path.
+The accumulation order follows rocBLAS 5.5.0.9811f2ea52 on MI50. Other builds may round differently.
+Run `build-gfx906/gfx906_mi50_bench --hc-bf16` to compare with the installed library.
+
+For FP16 inputs with FP32 output on gfx906, tune the exact chunk lengths you see. Keep prompt FP16 output off.
+This example covers two lengths of the Flash-Next router projection.
+
+```sh
+cmake --build build-gfx906 --target tune_rocblas hip_prefill_rocblas_gemm
+build-gfx906/tune_rocblas --f32-out --case 2047,512,2560,512 --case 2044,512,2560,512 --tuning-out build-gfx906/mi50.txt
+STRATA_HIP_PROMPT_F16=0 STRATA_ROCBLAS_VERBOSE=1 STRATA_ROCBLAS_TUNING=build-gfx906/mi50.txt build-gfx906/hip_prefill_rocblas_gemm
+```
+
+Pass `--rocblas-tuning build-gfx906/mi50.txt` to `run-mi50.py` to use the table. Each `f32o` row
+requires the same GPU architecture, rocBLAS version, dimensions, output stride and zero beta.
+The tuner checks for bitwise agreement on its test inputs. If every row says `default`, the smoke test
+skips and you can omit the table. Existing `f16o` rows still use the nearest token bucket.
 
 **Two cards: try `--pipeline-windows 2` (off by default on gfx906).** The first card starts the next verify window while the
 second still verifies this one ([MULTI_GPU.md](MULTI_GPU.md)). Add `--trim-stage-weights` with the explicit `--layer-split`.

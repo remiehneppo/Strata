@@ -181,18 +181,34 @@ static_assert(sizeof(Q80Block) == 34 && alignof(Q80Block) == 2 && offsetof(Q80Bl
 static_assert(sizeof(IQ4NLBlock) == 18 && alignof(IQ4NLBlock) == 2 && offsetof(IQ4NLBlock, qs) == 2);
 
 __device__ __forceinline__ float warp_sum(float x) {
+#if defined(STRATA_HIP_GFX906)
+    x += s26ts::xmov<16>(x);
+    x += s26ts::xmov<8>(x);
+    x += s26ts::xmov<4>(x);
+    x += s26ts::xmov<2>(x);
+    x += s26ts::xmov<1>(x);
+#else
 #pragma unroll
     for (int offset = WARP / 2; offset > 0; offset >>= 1) {
         x += __shfl_xor_sync(0xffffffff, x, offset, WARP);
     }
+#endif
     return x;
 }
 
 __device__ __forceinline__ float warp_max(float x) {
+#if defined(STRATA_HIP_GFX906)
+    x = fmaxf(x, s26ts::xmov<16>(x));
+    x = fmaxf(x, s26ts::xmov<8>(x));
+    x = fmaxf(x, s26ts::xmov<4>(x));
+    x = fmaxf(x, s26ts::xmov<2>(x));
+    x = fmaxf(x, s26ts::xmov<1>(x));
+#else
 #pragma unroll
     for (int offset = WARP / 2; offset > 0; offset >>= 1) {
         x = fmaxf(x, __shfl_xor_sync(0xffffffff, x, offset, WARP));
     }
+#endif
     return x;
 }
 
@@ -547,9 +563,8 @@ __device__ __forceinline__ int2 iq4_table_lookup(int q4) {
 #endif
 }
 
-// Exact pinned vec_dot_iq4_xs_q8_1: a lane consumes one 32-element subblock,
-// computes integer dot products, applies signed scale in the integer domain,
-// then multiplies the two half scales and integer sum in the original order.
+// Each lane consumes one 32-element subblock. Keep the scale order in sync
+// with the multi-column kernel for the same device.
 __device__ __forceinline__ float iq4_xs_q8_dot(const IQ4XSBlock* __restrict__ w,
                                               const Q81Block* __restrict__ x, int iqs) {
     int sumi = 0;
@@ -564,8 +579,14 @@ __device__ __forceinline__ float iq4_xs_q8_dot(const IQ4XSBlock* __restrict__ w,
     }
     const int ls = ((w->scales_l[iqs / 8] >> (iqs & 0x04)) & 0x0f) |
                    (((w->scales_h >> (iqs / 2)) & 0x03) << 4);
+#if defined(STRATA_HIP_GFX906)
+    // STRATA_MMVQ_WAVE=0 uses this for greedy and IQ4XSTraits for verify.
+    const float dw = __half2float(w->d) * (ls - 32);
+    const float d = dw * __low2float(x[iqs / 4].ds);
+#else
     sumi *= ls - 32;
     const float d = __half2float(w->d) * __low2float(x[iqs / 4].ds);
+#endif
     return d * sumi;
 }
 
@@ -1360,7 +1381,11 @@ static bool s26_tsum_on() {
 // S26 STRATA_LFUSE (PAIR): blocks n_out.. compute the same rows of w2 into y2 (two matrices of one shape on one
 // input in one launch; each output's code is the single matrix's)
 template<typename F, int NCOLS, int NW, int ROWS, bool TS = false, bool PAIR = false>
+#if defined(STRATA_HIP_GFX906)
+__launch_bounds__(NW * WARP, (ROWS <= 2 && NW <= 4 ? 2 : 1))
+#else
 __launch_bounds__(NW * WARP, (ROWS <= 2 ? 4 : 1))
+#endif
 __global__ void native_mmvq_multi_kernel(const typename F::Block* __restrict__ w, const Q81Block* x_, float* y_,
                                          int n_in, int n_out,
                                          const typename F::Block* __restrict__ w2 = nullptr, float* __restrict__ y2 = nullptr) {
@@ -1687,7 +1712,11 @@ __global__ void b6_mmvq_rows_kernel(const typename F::Block* __restrict__ w, con
 
 #if defined(__HIPCC__)
 template<typename F, int NCOLS, int ROWS>
+#if defined(STRATA_HIP_GFX906)
+__launch_bounds__(WARPS * WARP, 2)
+#else
 __launch_bounds__(WARPS * WARP, 4)
+#endif
 __global__ void b6_mmvq_rows_hip_occ_kernel(const typename F::Block* __restrict__ w, const Q81Block* __restrict__ x,
                                             float* __restrict__ y, int n_in, int n_out) {
     b6_mmvq_rows_impl<F, NCOLS, ROWS>(w, x, y, n_in, n_out);
@@ -3787,7 +3816,10 @@ void small_mmvq(const void* weights, const void* x_q8_1, float* y,
     validate_pointer(x_q8_1);
     validate_pointer(y);
     validate_stream(stream);
-    STRATA_WAVE_MMVQ(SmallTraits<Weight, Qi>)
+    // Q8_0 must use the same reduction tree with and without planar packing.
+    if constexpr (!std::is_same_v<Weight, Q80Block>) {
+        STRATA_WAVE_MMVQ(SmallTraits<Weight, Qi>)
+    }
     if (ncols > 1) {
         launch_multi<SmallTraits<Weight, Qi>>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
         launch_check();
@@ -3947,8 +3979,60 @@ std::unordered_map<const void*, Q8Packed>& q8_packed_registry() {
     return registry;
 }
 
+#if defined(STRATA_HIP_GFX906)
+// Flash-Next's wide projections have 80 Q8 blocks per row. Map the four logical
+// warps of native_q8_0_packed_kernel to two passes of one wave. Keep the same
+// 8 products per scale and add the four partials in order for greedy/verify parity.
+template<int NCOLS>
+__global__ __launch_bounds__(256) void q8_packed_2560_wave_kernel(
+        const int8_t* __restrict__ qs, const half* __restrict__ scales,
+        const Q81Block* __restrict__ x, float* __restrict__ y, int n_out) {
+    constexpr int nb = 2560 / 32;
+    const int lane = threadIdx.x & 63;
+    const int row = blockIdx.x * 4 + (threadIdx.x >> 6);
+    if (row >= n_out) return;
+    const int kqs = 2 * (lane % 4);
+    float partial[2][NCOLS] = {};
+#pragma unroll
+    for (int i = 0; i < 5; ++i) {
+        const int kbx = lane / 4 + 16 * i;
+        const size_t block = size_t(row) * nb + kbx;
+        const int* w = reinterpret_cast<const int*>(qs + block * 32) + kqs;
+        const int w0 = STRATA_Q8P_LOAD(w), w1 = STRATA_Q8P_LOAD(w + 1);
+        const float d = __half2float(scales[block]);
+#pragma unroll
+        for (int j = 0; j < NCOLS; ++j) {
+            const Q81Block& xb = x[j * nb + kbx];
+            const int* u = reinterpret_cast<const int*>(xb.qs) + kqs;
+            const int dot = STRATA_DP4A(w1, u[1], STRATA_DP4A(w0, u[0], 0));
+            partial[i % 2][j] += d * __low2float(xb.ds) * float(dot);
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < NCOLS; ++j) {
+        const float a = partial[0][j], b = partial[1][j];
+        const float v = ((a + __shfl_xor(a, 32, 64)) + b) + __shfl_xor(b, 32, 64);
+        const float sum = warp_sum(v);
+        if (lane == 0) y[size_t(j) * n_out + row] = sum;
+    }
+}
+#endif
+
 template<int NCOLS>
 void q8_packed_launch(const Q8Packed& w, const Q81Block* x, float* y, cudaStream_t s) {
+#if defined(STRATA_HIP_GFX906)
+    if constexpr (NCOLS > 1 && NCOLS <= 8) {
+        static const bool packed_wave = [] {
+            const char* v = std::getenv("STRATA_GFX906_Q8_PACKED_WAVE");
+            return v && v[0] == '1' && !v[1];
+        }();
+        if (packed_wave && !g_wave_off && w.n_in == 2560 && w.n_out >= 6144) {
+            q8_packed_2560_wave_kernel<NCOLS><<<(unsigned(w.n_out) + 3) / 4, 256, 0, s>>>(
+                w.qs, w.d, x, y, w.n_out);
+            return;
+        }
+    }
+#endif
     const bool persist = w.n_in <= Q8P_PERSIST_MAX_IN;
     const int grid = persist ? (std::min)(w.n_out, Q8P_PERSIST_GRID) : w.n_out;
     if (s26_tsum_on())
@@ -5026,7 +5110,9 @@ bool native_q8_0_inplace_enabled() {
 }
 
 bool native_q8_0_inplace_eligible(int n_in, int n_out) {
-#if defined(__HIPCC__)
+#if defined(STRATA_HIP_GFX906)
+    return n_in >= 640 && n_in % 32 == 0 && n_out >= q8_inplace_min_out();
+#elif defined(__HIPCC__)
     // HIP has no q8sm60 kernel: in place takes exactly the shapes STRATA_Q8_PACKED=1 copies, which
     // native_q8_0_packed_kernel runs for every column count
     return q8_packed_shape(n_in, n_out);

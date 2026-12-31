@@ -59,13 +59,13 @@ __host__ __device__ constexpr bool i8_unit_scale(int t) { return t == 20 || t ==
 __host__ __device__ constexpr bool i8_wide_scale(int t) { return t == 23; }   // scale -32..31: |sum x scale| can pass 2^23, plain 32-bit multiply
 __host__ __device__ constexpr bool i8_sign_type(int t) { return t == 16 || t == 17 || t == 18 || t == 21 || t == 22; }
 __host__ __device__ constexpr bool i8_gu_type(int t) {
-#ifdef STRATA_Q4_OPT
+#if defined(STRATA_Q4_OPT) || defined(STRATA_HIP_GFX906)
     if (t == 10 || t == 11) return true;
 #endif
     return t == 16 || t == 17 || t == 18 || t == 19 || t == 21 || t == 22 || t == 23 || t == 29 || t == 42 || t == 12 || t == 13 || t == 14 || t == 8;   // (42: the Q2_0 pack gate/up; 8: Q8_0 gate/up of the Qwen3.6 Q8_0 set and the one Q8_0 layer of UD-Q6_K_XL)
 }
 __host__ __device__ constexpr bool i8_d_type(int t) {
-#ifdef STRATA_Q4_OPT
+#if defined(STRATA_Q4_OPT) || defined(STRATA_HIP_GFX906)
     if (t == 10 || t == 11) return true;
 #endif
     return t == 12 || t == 20 || t == 42 || t == 6 || t == 8 || t == 7 || t == 13 || t == 14 || t == 16 || t == 17 || t == 18 || t == 21 || t == 22 || t == 23;
@@ -125,10 +125,10 @@ __device__ __forceinline__ I8P i8_uniform(I8P p) {
     return p;
 #endif
 }
-// the first dot product of a chain: 4 byte products plus 0.  gfx1030-1032 have the three-operand v_dot4_i32_i8 (the accumulating v_dot4c needs the
+// the first dot product of a chain: 4 byte products plus 0.  gfx1030-1032 and gfx906 have the three-operand v_dot4_i32_i8 (the accumulating v_dot4c needs the
 // accumulator zeroed first by a v_mov, one extra instruction per chain; the compiler picks the v_dot4c form for sdot4(a, b, 0)).
 __device__ __forceinline__ int i8_dot0(int a, int b) {
-#if defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__)
+#if defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__) || defined(__gfx906__)
     int r;
     __asm__("v_dot4_i32_i8 %0, %1, %2, 0" : "=v"(r) : "v"(a), "v"(b));
     return r;

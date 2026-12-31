@@ -29,6 +29,13 @@
 
 namespace strata::program::conv_cache {
 
+// With --prompt-cache-tail, saving the turn boundary immediately after the
+// penultimate chunk must not make that chunk the first eviction candidate.
+// Give it normal LRU priority for this read only. It is never pinned.
+inline bool stale_tail(int64_t length, int64_t tail, int64_t current_chunk_tail) {
+    return tail >= 0 && length == tail && tail != current_chunk_tail;
+}
+
 /// The index in `stamps` of the chain item to drop once the chain holds more than `cap` items.  `stamps`
 /// are the items' last-use stamps; the caller owns the chain and erases the returned index.  Pure and
 /// deterministic so conv_cache_test.cpp can walk the scenarios by hand.

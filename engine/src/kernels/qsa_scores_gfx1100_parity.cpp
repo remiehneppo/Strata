@@ -1,5 +1,6 @@
 // GPU contract test for the optional gfx1100 port of PR1825. Synthetic, no model or coding score.
 #include "strata/kernels/qsa.hpp"
+#include "strata/execution/runtime_policy.hpp"
 #include "strata/kernels/qsa_select.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include <cuda_runtime.h>
@@ -127,8 +128,12 @@ void check(Case c) {
         for (int64_t j = steps[i*k::kStepCount+k::kStepWidth]; j < cap; ++j)
             require(iav[i*cap+j] == -1, "ID padding overwritten");
     for (auto* v: {&p, &d, &query, &step, &a, &b, &ia, &ib}) v->guard();
-    const bool branch = std::getenv("STRATA_SCORES_THREAD") &&
-        std::atoi(std::getenv("STRATA_SCORES_THREAD")) == 1 && bound >= 16385 && bound <= nb && nq >= 64;
+#if defined(STRATA_HIP_GFX906)
+    const int64_t threshold = nq >= 256 ? 4097 : nq >= 128 ? 8193 : 16385;
+#else
+    const int64_t threshold = 16385;
+#endif
+    const bool branch = bound >= threshold && bound <= nb && nq >= 64;
     std::printf("PASS ctx=%lld nq=%lld capacity=%lld mode=%d bound=%lld expected_thread=%d scores=%llu ids=%lld\n",
                 (long long)c.context, (long long)nq, (long long)c.capacity, c.mode, (long long)bound,
                 (int)branch, (unsigned long long)checked, (long long)(nq*cap));
@@ -161,9 +166,23 @@ int main(int argc, char** argv) {
     int devices = 0;
     if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) { std::puts("SKIP no GPU"); return 77; }
     cudaDeviceProp properties{}; ck(cudaGetDeviceProperties(&properties, 0));
+#if defined(STRATA_HIP_GFX906)
+    if (!k::gfx_arch_is(properties.gcnArchName, "gfx906")) { std::puts("SKIP requires gfx906"); return 77; }
+#else
     if (!k::gfx_arch_is(properties.gcnArchName, "gfx1100") && !k::gfx_arch_is_gfx12(properties.gcnArchName)) { std::puts("SKIP requires gfx1100 or gfx12"); return 77; }
+#endif
     require(std::getenv("STRATA_SCORES_THREAD") && std::strcmp(std::getenv("STRATA_SCORES_THREAD"), "1") == 0,
             "run with STRATA_SCORES_THREAD=1 so the candidate branch is tested");
+    // Standalone tests have no server to bind the process environment to the selector.
+    strata::execution::RuntimePolicy policy;
+    policy.selector.thread = 1;
+    policy.selector.log_thread = std::getenv("STRATA_SCORES_THREAD_TRACE") != nullptr;
+    strata::execution::PolicyBinding::Scope scope(policy);
+#if defined(STRATA_HIP_GFX906)
+    for (int64_t context: {16383,16384,32767,32768})
+        for (int64_t n: {127,128,255,256})
+            check({context,n,262144,0,0,context == 16384 && n == 256});
+#endif
     const bool full = argc > 1 && std::strcmp(argv[1], "--full") == 0;
     for (int64_t n: {1,6,8,9,63,64,65,127,128,129,256})
         check({131075,n,262144,0,0,false});

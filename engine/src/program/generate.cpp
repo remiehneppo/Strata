@@ -19513,6 +19513,8 @@ int main(int argc, char** argv) {
         int64_t pp_total = 0, pp_from = 0, pp_next_check = 0;
         int64_t pp_check_anchor = 0;   // #6052: where the request resumed: the periodic checkpoints sit on its grid
         bool pp_tail_saved = false;
+        int64_t pp_chunk_tail = -1;
+        int64_t pp_read_end = 0, pp_short_read = 0;
         // #471: the position the prompt pass has read up to (a chunk's or a window's end): what a request cancelled
         // mid-read reports as read, instead of the whole prompt
         int64_t pp_reached = 0;
@@ -19706,9 +19708,10 @@ int main(int argc, char** argv) {
                 stamps.reserve(checks.size());
                 for (const ConvCheckpoint& k : checks) {
                     stamps.push_back(k.used);
-                    is_tail.push_back(tail_ckpt_len >= 0 && (int64_t) k.ids.size() == tail_ckpt_len);
+                    is_tail.push_back(strata::program::conv_cache::stale_tail(
+                        (int64_t) k.ids.size(), tail_ckpt_len, o.prompt_cache_spread ? -1 : pp_chunk_tail));
                 }
-                // the tail checkpoint serves only a branch of the last request: it leaves before a periodic one
+                // Only a stale tail leaves before a periodic checkpoint.
                 std::unique_ptr<bool[]> tail_flags(new bool[is_tail.size()]);
                 for (size_t i = 0; i < is_tail.size(); ++i) tail_flags[i] = is_tail[i] != 0;
                 // the pin=N prefix is never the victim (flags only when one is pinned: nothing changes without)
@@ -19726,6 +19729,9 @@ int main(int argc, char** argv) {
                                                                  o.prompt_cache, tail_flags.get(), pin_flags.get())
                     : strata::program::conv_cache::eviction_victim(stamps.data(), stamps.size(), o.prompt_cache,
                                                                    tail_flags.get(), pin_flags.get());
+                if (ckpt_trace)
+                    std::fprintf(stderr, "strata trace: evicting checkpoint at %lld to save %lld\n",
+                                 (long long) checks[victim].ids.size(), (long long) L);
                 ckpt_pool.give(std::move(checks[victim]));   // (STRATA_CKPT_POOL; else nothing)
                 checks.erase(checks.begin() + (std::ptrdiff_t) victim);
             }
@@ -19799,8 +19805,8 @@ int main(int argc, char** argv) {
             // Keep the prefill's existing chunk geometry. One extra near-tail checkpoint
             // can serve a branch whose shared prefix ends before the final cached state.
             const bool tail_checkpoint = o.prompt_cache_tail && o.prompt_cache > 0 && o.prompt_cache_every > 0 &&
-                !multi_gpu && !pp_tail_saved && pp_total - done > std::max<int64_t>(1, o.short_read) &&
-                pp_total - done <= T &&   // this chunk's real size (--prefill auto chunks differ from o.prefill_chunk)
+                !multi_gpu && !pp_tail_saved &&
+                strata::core::near_tail_checkpoint(pp_total, pp_read_end, done, T, pp_short_read) &&
                 !sp.layer_major_mid();
             if (periodic_checkpoint || tail_checkpoint) {
                 bool saved = false;
@@ -19833,7 +19839,10 @@ int main(int argc, char** argv) {
                                          "above); the request goes on without it\n", (long long) done);
                 }
                 if (periodic_checkpoint) pp_next_check = strata::core::next_periodic_checkpoint(pp_check_anchor, done, o.prompt_cache_every);
-                if (tail_checkpoint) pp_tail_saved = true;
+                if (tail_checkpoint) {
+                    pp_tail_saved = true;
+                    if (saved && !periodic_checkpoint) pp_chunk_tail = done;
+                }
             }
             return true;
         };
@@ -27269,6 +27278,8 @@ int main(int argc, char** argv) {
             const bool geni = bgen_rewritten ? bgen_img : (line.rfind("GENI ", 0) == 0);
             const bool is_gen = bgen_rewritten || geni || line.rfind("GEN ", 0) == 0;
             if (is_gen) {
+                tr("gen begin");
+                strata::core::progress_at("request: reading generation parameters");
                 refresh_file_tier();
                 if (dc_learning || dc_calib) {   // the request's arrival, before its prompt is read: a pause since the last one ended starts a new busy run
                     const Clock::time_point dc_now = Clock::now();
@@ -27656,6 +27667,10 @@ int main(int argc, char** argv) {
             const Clock::time_point r0 = Clock::now();
             Clock::time_point read_t0 = r0;   // where the prompt pass itself starts (after a park and a restore): the SSD tier's cost rule
             tr("r0");
+            // Count completed setup steps separately. A cold session can spend most of
+            // the watchdog interval in setup before the first prompt layer runs.
+            strata::core::progress_at("request: resolving prompt checkpoints", n);
+            strata::core::progress_beat();
             strata::core::conversation_checkpoint_join(nullptr);   // STRATA_CKPT_ASYNC: the last save's copy has landed
             const int64_t streamed0 = sp.chain_experts_streamed();   // the DONE line's experts_streamed= is the difference
             // ---- where this request starts reading: the live session, or a checkpoint, whose tokens AND pictures are
@@ -29265,6 +29280,9 @@ int main(int argc, char** argv) {
             }
             int64_t reread_to = -1;   // STRATA_CKPT_REREAD only: read [0, reread_to) again instead of restoring
             if (resume == 0) {
+                tr("session reset", n);
+                strata::core::progress_at("request: clearing session for prompt", n);
+                strata::core::progress_beat();
                 strata::core::session_zero(active_ss(0), g, nullptr, main_cs);
                 cudaStreamSynchronize(main_stream);
                 for (size_t i = 0; i < stages.size(); ++i) {
@@ -29393,6 +29411,8 @@ int main(int argc, char** argv) {
             // host copies and slots are always current (every writer writes both), so they need nothing
             if (use_mtp && resume > 0 && reread_to <= 0) active_mtp().kv_restore(resume);
             tr("request", n, geni ? 1 : 0);
+            strata::core::progress_at("request: preparing prompt state from token", resume);
+            strata::core::progress_beat();
             req_times = ReqTimes{};
             if (use_mtp) active_mtp().set_prompt_len(n);
             // KVA: the draft layer's first real cell for the state this request continues from (0 for a cold read - the
@@ -29478,6 +29498,7 @@ int main(int argc, char** argv) {
             pp_check_anchor = resume;
             pp_next_check = reread_to > 0 || !req_ckpt ? INT64_MAX : resume + o.prompt_cache_every;   // ckpt=0: none
             pp_tail_saved = reread_to > 0 || !req_ckpt;   // ckpt=0 (#861): no tail checkpoint either
+            pp_chunk_tail = -1;
             {
                 std::lock_guard<std::mutex> lk(part_mu);
                 part_at.clear();
@@ -29485,6 +29506,7 @@ int main(int argc, char** argv) {
             }
             std::printf("RESUME %lld\n", (long long) resume);   // before reading: this many prompt tokens are reused
             strata::core::progress_at("reading the prompt, from token", read_from);
+            strata::core::progress_beat();
             std::fflush(stdout);
             // A SHORT PART OF THE PROMPT - the new message of a chat that continues from a checkpoint, the assistant
             // header - goes through the verify windows, S tokens at a time, as decode reads them.  The batched path
@@ -32113,6 +32135,8 @@ int main(int argc, char** argv) {
                 const int64_t read_to = merge_at >= 0 ? merge_at : to;   // (merge_at > at: the part's windows before it)
                 const auto tsp = Clock::now();
                 pp_exact = false;   // a batched or pipelined part is in flight: a cancel may leave the state past pp_reached
+                pp_read_end = read_to;
+                pp_short_read = req_short_read;
                 const bool sp_ok = read_to <= at || (win ? read_windows(at, read_to, err) : read_part(at, to, err));
                 if (sp_ok) pp_exact = true;
                 if (trace) {

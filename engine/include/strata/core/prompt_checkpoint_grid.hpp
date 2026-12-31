@@ -22,4 +22,13 @@ inline int64_t next_periodic_checkpoint(int64_t anchor, int64_t done, int64_t ev
     return anchor + k * every;
 }
 
+// A short assistant header and the final token can run outside batched prefill.
+// Compare the last two chunks within the read, excluding that suffix.
+inline bool near_tail_checkpoint(int64_t total, int64_t read_end, int64_t done,
+                                 int64_t chunk, int64_t short_read) {
+    if (done < 0 || done >= read_end || read_end > total || chunk <= 0) return false;
+    const int64_t suffix = short_read > 1 ? short_read : 1;
+    return total - read_end <= suffix && total - done > suffix && read_end - done <= chunk;
+}
+
 }  // namespace strata::core

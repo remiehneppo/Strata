@@ -21,6 +21,17 @@ __device__ __forceinline__ float xmov(float v) {
     if constexpr (O == 16) return xmov16(v);
     else return __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x160 + O, 0xf, 0xf, false));
 }
+#elif defined(__HIP_PLATFORM_AMD__) && defined(STRATA_HIP_GFX906)
+template <int O>
+__device__ __forceinline__ float xmov(float v) {
+    const int b = __float_as_int(v);
+    if constexpr (O == 1) return __int_as_float(__builtin_amdgcn_mov_dpp(b, 0xb1, 0xf, 0xf, true));
+    else if constexpr (O == 2) return __int_as_float(__builtin_amdgcn_mov_dpp(b, 0x4e, 0xf, 0xf, true));
+    else if constexpr (O == 4) return __int_as_float(__builtin_amdgcn_ds_swizzle(b, 0x1f | (4 << 10)));
+    else if constexpr (O == 8) return __int_as_float(__builtin_amdgcn_ds_swizzle(b, 0x1f | (8 << 10)));
+    else if constexpr (O == 16) return __int_as_float(__builtin_amdgcn_ds_swizzle(b, 0x1f | (16 << 10)));
+    else return __shfl_xor_sync(0xffffffffu, v, O);
+}
 #else
 template <int O>
 __device__ __forceinline__ float xmov(float v) { return __shfl_xor_sync(0xffffffffu, v, O); }

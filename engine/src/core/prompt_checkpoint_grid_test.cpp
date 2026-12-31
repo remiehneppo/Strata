@@ -54,6 +54,15 @@ void expect(const char* what, int64_t resume, int64_t total, std::vector<int64_t
 }  // namespace
 
 int main() {
+    using strata::core::near_tail_checkpoint;
+    check(near_tail_checkpoint(2304, 2298, 1149, 1149, 64), "two equal chunks before assistant header");
+    check(near_tail_checkpoint(2304, 2297, 1149, 1149, 64), "2297 batched tokens and seven trailing tokens");
+    check(near_tail_checkpoint(4096, 4090, 2045, 2045, 64), "4K with a short header");
+    check(near_tail_checkpoint(4097, 4096, 2048, 2048, 0), "last token outside prefill");
+    check(!near_tail_checkpoint(4096, 4090, 4090, 2045, 64), "skip final boundary");
+    check(!near_tail_checkpoint(4096, 2048, 1024, 1024, 64), "earlier turn");
+    check(!near_tail_checkpoint(4096, 4090, 1024, 1024, 64), "more than one chunk left");
+    check(!near_tail_checkpoint(4096, 4090, 4040, 1024, 64), "short read only");
     // #6052's numbers: 61,647 tokens in four equal chunks of 15,412 (the last 15,411), spacing 16,384
     expect("equal chunks just under the spacing (#6052)", 0, 61647, {15412}, 16384, {30824, 46236, 61647});
     // two equal ~30.8K chunks under an auto:32768 cap: one per chunk end past a grid point (the spacing is a target)

@@ -20,6 +20,9 @@
 #include <cstring>
 #include "strata/kernels/qsa_prompt_attn.hpp"
 #include "strata/kernels/gfx_arch.hpp"
+#if defined(STRATA_HIP_GFX906)
+#include "strata/kernels/mi50_w4s8.hpp"
+#endif
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/pdl.hpp"
@@ -7321,6 +7324,22 @@ bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int3
         // keeps the old kernel.
         // #371: the compute capability with its minor - sm_70 (V100) has no m16n8k8 (the kernels trap below sm_75)
 #if defined(STRATA_HIP_GFX906)
+        // Opt-in MI50 Wave64 v_dot2_f32_f16 QSA prompt attention for --kv int8 (mode 1) and --kv k8v4 (mode 3).
+        static const bool g906_fdot2 = [] {
+            const char* v = std::getenv("STRATA_GFX906_PATTN_FDOT2");
+            return v != nullptr && v[0] == '1' && v[1] == '\0';
+        }();
+        if (g906_fdot2 && G == 12 && s.head_dim == HD && s.n_head == (int64_t) G * s.n_head_kv &&
+            cap > 0 && ids && steps && pools.page_table && !qsa_pools_fp8(pools) && pools.k_q != nullptr) {
+            const int kv_mode = (pools.v_q4 != nullptr) ? 3 : 1;
+            const float attn_scale = 1.0f / sqrtf((float) HD);
+            if (strata::kernels::mi50_w4s8::qsa_prompt_attn_fdot2_gfx906(
+                    q, pools.k_q, pools.k_scale, pools.v_q, pools.v_scale, pools.v_q4,
+                    pools.page_table, ids, steps, (int) s.n_head_kv, (int) s.page_size,
+                    kv_mode, attn_scale, attn, cap, n_q, stream)) {
+                return true;
+            }
+        }
         return false;   // gfx906: the tensor-core and WMMA kernels are not for it; the FP32 kernel runs
 #endif
         static int cc[64] = {};

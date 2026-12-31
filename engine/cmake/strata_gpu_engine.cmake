@@ -113,6 +113,9 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                           src/kernels/ngram.cpp
                           src/ngram/ple_reader.cpp
                           src/platform/direct_file.cpp)
+  if(STRATA_HIP_GFX906)
+    target_sources(strata_kernels PRIVATE src/kernels/cuda/mi50_w4s8.cu)
+  endif()
   if(STRATA_HAVE_Q4S_BUILD)   # the Qwen4 .strata (Q4S) experts' kernels: the q4_lite shape only (cmake/strata_geometry.cmake)
     target_sources(strata_kernels PRIVATE src/kernels/cuda/q4s_expert.cu)
   endif()
@@ -138,7 +141,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   # Exact gfx1100 prompt scorer (PR1825 method port): optional standalone test,
   # also available where the published source omits tests/.
   option(STRATA_PARITY_GFX1100_QSA_SCORES "Build the exact gfx1100 QSA score/ID check" OFF)
-  if(STRATA_ENABLE_HIP AND (STRATA_BUILD_TESTS OR STRATA_PARITY_GFX1100_QSA_SCORES))
+  if((STRATA_ENABLE_HIP OR STRATA_HIP_GFX906) AND (STRATA_BUILD_TESTS OR STRATA_PARITY_GFX1100_QSA_SCORES))
     set_source_files_properties(src/kernels/cuda/qsa_scores_gfx1100_test.cu
                                 src/kernels/qsa_scores_gfx1100_parity.cpp PROPERTIES LANGUAGE HIP)
     add_executable(qsa_scores_gfx1100_parity src/kernels/qsa_scores_gfx1100_parity.cpp

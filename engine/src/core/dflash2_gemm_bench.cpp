@@ -1,6 +1,6 @@
 // src/core/dflash2_gemm_bench.cpp - the drafter's Q8/Q4 GEMM (kernels/dflash2.hpp df2_gemm) on random planar weights: GB/s per shape and column count.
 //
-//     dflash2_gemm_bench [iters] [q4|q8] [q4lite]
+//     dflash2_gemm_bench [iters] [q4|q8] [q4lite] [--cols 1..8]
 //       q4     : the Q4_0 pack's GEMM (kernels/cuda/dflash2.cu gemm4_*); default is Q8_0 (gemm8_*)
 //       q4lite : Qwen4 DFlash2 shapes; default is Flash-Next DFlash2 shapes
 //
@@ -17,7 +17,8 @@
 #include <vector>
 
 int main(int argc, char** argv) {
-    int iters = 50;
+    int iters = 50, ncols = 8;
+    bool differs = false;
     bool q4 = false;
     bool q4lite = false;
     for (int i = 1; i < argc; ++i) {
@@ -27,6 +28,11 @@ int main(int argc, char** argv) {
             q4 = false;
         } else if (std::strcmp(argv[i], "q4lite") == 0) {
             q4lite = true;
+        } else if (std::strcmp(argv[i], "--cols") == 0) {
+            if (++i == argc || (ncols = std::atoi(argv[i])) < 1 || ncols > 8) {
+                std::fprintf(stderr, "--cols expects 1..8\n");
+                return 2;
+            }
         } else if (int n = std::atoi(argv[i]); n > 0) {
             iters = n;
         }
@@ -56,9 +62,15 @@ int main(int argc, char** argv) {
     const Shape* shapes = q4lite ? kQ4LiteShapes : kFlashNextShapes;
     const size_t nshapes = q4lite ? (sizeof(kQ4LiteShapes) / sizeof(kQ4LiteShapes[0]))
                                   : (sizeof(kFlashNextShapes) / sizeof(kFlashNextShapes[0]));
+    auto check = [](cudaError_t status) {
+        if (status != cudaSuccess) {
+            std::fprintf(stderr, "DFlash2 benchmark failed: %s\n", cudaGetErrorString(status));
+            std::exit(2);
+        }
+    };
     cudaEvent_t a, b;
-    cudaEventCreate(&a);
-    cudaEventCreate(&b);
+    check(cudaEventCreate(&a));
+    check(cudaEventCreate(&b));
     for (size_t si = 0; si < nshapes; ++si) {
         const Shape& sh = shapes[si];
         size_t wbytes[3] = {0, 0, 0};
@@ -83,7 +95,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "alloc\n");
             return 1;
         }
-        cudaMemset(wbuf, 0x11, (size_t) sets * set_stride);
+        check(cudaMemset(wbuf, 0x11, (size_t) sets * set_stride));
         uint8_t* xq = nullptr;
         float *xd = nullptr, *y = nullptr;
         const size_t ny = 8 * total_out;
@@ -97,52 +109,57 @@ int main(int argc, char** argv) {
             std::vector<int8_t> hx((size_t) sh.n_in * 8);
             uint32_t rs = 777u;
             for (auto& v : hx) { rs = rs * 1664525u + 1013904223u; v = (int8_t) (rs >> 20); }
-            cudaMemcpy(xq, hx.data(), hx.size(), cudaMemcpyHostToDevice);
+            check(cudaMemcpy(xq, hx.data(), hx.size(), cudaMemcpyHostToDevice));
             std::vector<float> ones((size_t) sh.n_in / 32 * 8);
             for (auto& v : ones) { rs = rs * 1664525u + 1013904223u; v = 0.005f + 0.001f * (float) ((rs >> 20) % 16); }
-            cudaMemcpy(xd, ones.data(), ones.size() * 4, cudaMemcpyHostToDevice);
+            check(cudaMemcpy(xd, ones.data(), ones.size() * 4, cudaMemcpyHostToDevice));
         }
         std::vector<float> yref;
         std::vector<int> vars = {1, 2, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26};
         if (q4) {
             for (int v = 27; v <= 45; ++v) vars.push_back(v);
             vars.push_back(50);   // HIP: gemm4_lds_pf_kernel (n_in 2048); elsewhere, and for other shapes, it falls back to 21 / 26
+#if defined(STRATA_HIP_GFX906)
+            vars.push_back(52);   // gfx906 signed Q4, 1/2/4/8 columns
+#endif
             vars.push_back(51);   // HIP: gemm4_lds_kernel (n_in up to 7168); likewise
         }
         for (int var : vars) {
             strata::kernels::df2_gemm_variant(var);
-            const int ncols = 8;
+
             {   // bitwise against variant 1
                 strata::kernels::Df2Mat m[3];
                 for (int i = 0; i < sh.mats; ++i) m[i] = {wbuf + woff[i], y + yoff[i], sh.n_out[i], q4};
-                cudaMemset(y, 0, ny * 4);
+                check(cudaMemset(y, 0, ny * 4));
                 strata::kernels::df2_gemm(m, sh.mats, xq, xd, sh.n_in, ncols, nullptr);
-                cudaDeviceSynchronize();
+                check(cudaDeviceSynchronize());
                 std::vector<float> hy(ny);
-                cudaMemcpy(hy.data(), y, ny * 4, cudaMemcpyDeviceToHost);
+                check(cudaMemcpy(hy.data(), y, ny * 4, cudaMemcpyDeviceToHost));
                 if (var == 1) yref = hy;
-                std::printf("%s %-30s variant %2d: %s  ", q4 ? "q4" : "q8", sh.name, var, std::memcmp(hy.data(), yref.data(), ny * 4) == 0 ? "bitwise" : "DIFFERS");
+                const bool match = std::memcmp(hy.data(), yref.data(), ny * sizeof(float)) == 0;
+                differs |= !match;
+                std::printf("%s %-30s variant %2d: %s  ", q4 ? "q4" : "q8", sh.name, var, match ? "bitwise" : "DIFFERS");
             }
-            cudaDeviceSynchronize();
-            cudaEventRecord(a);
+            check(cudaDeviceSynchronize());
+            check(cudaEventRecord(a));
             for (int it = 0; it < iters; ++it) {
                 strata::kernels::Df2Mat m[3];
                 uint8_t* set_base = wbuf + (size_t) (it % sets) * set_stride;
                 for (int i = 0; i < sh.mats; ++i) m[i] = {set_base + woff[i], y + yoff[i], sh.n_out[i], q4};
                 strata::kernels::df2_gemm(m, sh.mats, xq, xd, sh.n_in, ncols, nullptr);
             }
-            cudaEventRecord(b);
-            cudaEventSynchronize(b);
+            check(cudaEventRecord(b));
+            check(cudaEventSynchronize(b));
             float ms;
-            cudaEventElapsedTime(&ms, a, b);
+            check(cudaEventElapsedTime(&ms, a, b));
             const double bytes = (double) per_set;
             std::printf("%7.1f us  %6.1f GB/s\n", 1000.0 * ms / iters, bytes * iters / (ms / 1000.0) / 1e9);
         }
         strata::kernels::df2_gemm_variant(0);
-        cudaFree(wbuf);
-        cudaFree(xq); cudaFree(xd); cudaFree(y);
+        check(cudaFree(wbuf));
+        check(cudaFree(xq)); check(cudaFree(xd)); check(cudaFree(y));
     }
-    cudaEventDestroy(a);
-    cudaEventDestroy(b);
-    return 0;
+    check(cudaEventDestroy(a));
+    check(cudaEventDestroy(b));
+    return differs ? 1 : 0;
 }

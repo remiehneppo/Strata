@@ -176,6 +176,31 @@ int main() {
     CHECK(!i8_expert_class_default(0, "gfx1031"));
     CHECK(!i8_expert_class_default(-1, "gfx1201"));
     CHECK(!i8_expert_class_default(-1, nullptr));
+    // gfx906 (AMD Instinct MI50 / MI60 / Radeon VII): native v_dot4_i32_i8, no matrix cores
+    CHECK(gfx_arch_is_gfx906("gfx906"));
+    CHECK(gfx_arch_is_gfx906("gfx906:sramecc+:xnack-"));
+    CHECK(!gfx_arch_is_gfx906("gfx908"));
+    CHECK(!gfx_arch_is_gfx906("gfx1030"));
+    CHECK(!gfx_arch_is_gfx906(""));
+    CHECK(!gfx_arch_is_gfx906(nullptr));
+    CHECK(i8_expert_class_default(-1, "gfx906"));
+    CHECK(!i8_expert_class_default(0, "gfx906"));
+    CHECK(!i8_expert_class_default(1, "gfx906"));
+    CHECK(i8_expert_takes(-1, "gfx906", 256, true));
+    CHECK(i8_expert_takes(-1, "gfx906:sramecc+:xnack-", 4096, true));
+    CHECK(!i8_expert_takes(-1, "gfx906", 255, true));
+    CHECK(!i8_expert_takes(-1, "gfx906", 4096, false));
+    CHECK(!i8_expert_takes(0, "gfx906", 4096, true));
+    CHECK(i8_expert_takes(1, "gfx906", 256, true));
+    // gfx906 Q3_K prompt experts (default ON for aligned geometries including Flash-Next 2560x640; =0 opts out)
+    CHECK(i8_q3k_gfx906_enabled(nullptr, "gfx906", 2560, 640));
+    CHECK(i8_q3k_gfx906_enabled("", "gfx906:sramecc+:xnack-", 2560, 640));
+    CHECK(i8_q3k_gfx906_enabled("1", "gfx906", 2560, 640));
+    CHECK(i8_q3k_gfx906_enabled("2", "gfx906", 2048, 512));
+    CHECK(!i8_q3k_gfx906_enabled("0", "gfx906", 2560, 640));
+    CHECK(!i8_q3k_gfx906_enabled(nullptr, "gfx906", 2560, 600));
+    CHECK(!i8_q3k_gfx906_enabled(nullptr, "gfx1031", 2560, 640));
+    CHECK(!i8_q3k_gfx906_enabled(nullptr, nullptr, 2560, 640));
     // a build without llama.cpp's MMQ: an unset switch reads as 1 on every card, a value the user set is kept; a build with MMQ is the table above
     CHECK(i8_switch_effective(-1, true) == 1);
     CHECK(i8_switch_effective(0, true) == 0);

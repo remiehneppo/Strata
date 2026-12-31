@@ -535,7 +535,12 @@ int gdn_chunk_cc() {
 }  // namespace
 
 bool gdn_chunk_available() {
-#if defined(__HIPCC__) || !defined(STRATA_EXPERIMENTAL_SM60)
+#if defined(STRATA_HIP_GFX906)
+    // Opt-in on gfx906 (MI50 / Vega 20): KKT swizzled layout uses exactly 64 KiB LDS,
+    // FWD uses 42.5 KiB LDS. Enable only when STRATA_GDN_CHUNK=2 is explicitly set.
+    const char* v = std::getenv("STRATA_GDN_CHUNK");
+    return v != nullptr && v[0] == '2' && v[1] == '\0';
+#elif defined(__HIPCC__) || !defined(STRATA_EXPERIMENTAL_SM60)
     return false;  // the chunked path is compiled and dispatched only in the Volta experimental build
 #else
     return gdn_chunk_cc() == 70;

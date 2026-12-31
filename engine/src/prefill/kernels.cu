@@ -6112,6 +6112,27 @@ static void gdn_recurrence_impl(int variant, float* state, const float* h, const
                                 void* stream, int64_t ld16, bool with_out) {
     if (ld16 <= 0) ld16 = (int64_t) HV * S;
     static const bool serial = std::getenv("STRATA_GDN_REC_HEADS") != nullptr;   // the one-block-per-head kernel (A/B)
+#if defined(STRATA_HIP_GFX906) || defined(STRATA_EXPERIMENTAL_SM60)
+#if defined(STRATA_HIP_GFX906)
+    const bool use_chunks = !serial && (variant == 0 || variant == 1) && T >= 64 && gdn_chunk_available();
+#else
+    const char* chunk_v = std::getenv("STRATA_GDN_CHUNK");
+    const bool chunked = chunk_v && std::atoi(chunk_v) > 0;
+    const bool use_chunks = !serial && T >= 64 && chunked;
+#endif
+    if (use_chunks) {
+        // the chunked prefix + the recurrence over the tail (< 64 tokens), then the out norm over all of T
+        const int64_t T64 = T - T % 64;
+        gdn_chunk_recurrence(state, h, gate, beta, y, T64, stream);
+        if (T > T64)
+            gdn_rec_cols_pipe_kernel<<<HV * NCB, dim3(CB, RG), 0, (cudaStream_t) stream>>>(
+                state, h + T64 * C, gate + T64 * HV, beta + T64 * HV, y + T64 * (size_t) HV * S, T - T64);
+        if (with_out)
+            gdn_out_norm_kernel<<<dim3((unsigned) T, HV), S, 0, (cudaStream_t) stream>>>(z, gamma, eps, y, y16, ld16);
+        check("gdn_recurrence (chunked)");
+        return;
+    }
+#endif
 #if defined(__HIPCC__)
     if (variant == 0 || variant == 1) {
         // STRATA_GDN_CHUNKED=1 (opt-in): the chunked recurrence on the gfx11 matrix cores, FP16 operands (other bits;
@@ -6169,15 +6190,8 @@ static void gdn_recurrence_impl(int variant, float* state, const float* h, const
 #else
     (void) variant;   // the quad recurrence kernels are AMD-only
 #endif
-#if defined(STRATA_EXPERIMENTAL_SM60)
-    // v100/gdn-chunk: the chunked recurrence (src/prefill/gdn_chunk.cu) on Volta, where the token chain is the
-    // cost.  STRATA_GDN_CHUNK=0 forces the recurrence, =1 forces the chunked path (the parity test's A/B switch);
-    // unset: cc == 7.0 only, every other architecture keeps the recurrence bit-for-bit as before.  Read per call
-    // on purpose - cheap next to the work, and the tests flip it between two launches.
-    const char* chunk_v = std::getenv("STRATA_GDN_CHUNK");
-    const int chunk_env = chunk_v && *chunk_v ? std::atoi(chunk_v) : -1;
-    static const bool volta = gdn_chunk_available();   // runtime cc == 7.0 (the kernels are compiled for sm_70 only)
-    const bool chunked = !serial && T > 0 && (chunk_env >= 0 ? chunk_env != 0 : false);
+#if defined(STRATA_EXPERIMENTAL_SM60) && !defined(STRATA_HIP_GFX906)
+    static const bool volta = gdn_chunk_available();
     // v100/gdn-chunk: the sync-free warp-reduction recurrence (bit-exact vs gdn_rec_cols_pipe) is the
     // measured-fast path on Volta; the chunked recurrence is opt-in (STRATA_GDN_CHUNK=1/2) - correct and
     // measured, but slower than this on the V100 (bench/gdn_chunk_bench).  STRATA_GDN_REC_WARP=0 restores
@@ -6188,16 +6202,7 @@ static void gdn_recurrence_impl(int variant, float* state, const float* h, const
     const char* warp_v = std::getenv("STRATA_GDN_REC_WARP");
     const int warp_env = warp_v && *warp_v ? std::atoi(warp_v) : 0;
     const bool warp_rec = !serial && !chunked && T > 0 && volta && warp_env != 0;
-    if (chunked && T >= 64) {
-        // the chunked prefix + the recurrence over the tail (< 64 tokens), then the out norm over all of T
-        const int64_t T64 = T - T % 64;
-        gdn_chunk_recurrence(state, h, gate, beta, y, T64, stream);
-        if (T > T64)
-            gdn_rec_cols_pipe_kernel<<<HV * NCB, dim3(CB, RG), 0, (cudaStream_t) stream>>>(
-                state, h + T64 * C, gate + T64 * HV, beta + T64 * HV, y + T64 * (size_t) HV * S, T - T64);
-        if (with_out)
-            gdn_out_norm_kernel<<<dim3((unsigned) T, HV), S, 0, (cudaStream_t) stream>>>(z, gamma, eps, y, y16, ld16);
-    } else if (warp_rec) {
+    if (warp_rec) {
         // =2: the 4-accumulator chain split on the pipelined structure (FP32-level, not bit-exact);
         // =1: the sync-free bit-exact warp reduction (measured slower - kept as the bitwise control)
         if (warp_env == 2)

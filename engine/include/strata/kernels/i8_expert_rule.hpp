@@ -37,6 +37,15 @@ inline bool i8_q2k_enabled(const char* text, int64_t n_embd, int64_t n_ff) {
     return i8_kquants_level(text) >= 2 && n_embd == 2048 && n_ff == 512;
 }
 
+/// On AMD gfx906 (MI50 / MI60 / Radeon VII), Q3_K prompt experts use native v_dot4_i32_i8 for any aligned geometry
+/// (n_embd % 256 == 0 && n_ff % 128 == 0, including Flash-Next 2560 x 640) by default unless STRATA_EXPERT_I8_KQUANTS=0.
+inline bool i8_q3k_gfx906_enabled(const char* text, const char* gcn, int64_t n_embd, int64_t n_ff) {
+    if (!gfx_arch_is(gcn, "gfx906") || n_embd <= 0 || n_ff <= 0 || (n_embd % 256) != 0 || (n_ff % 128) != 0)
+        return false;
+    if (text == nullptr || text[0] == '\0') return true;
+    return i8_kquants_level(text) >= 1;
+}
+
 /// RDNA23 can also use tile 8 for Q4_K, Q5_K, Q6_K and Q5_1. Its separate
 /// weight loader has no Q2_K or Q3_K decoder on any device.
 inline bool i8_tile8_allowed(int gu, int down, bool rdna23) {
@@ -49,6 +58,11 @@ inline bool gfx_arch_is_gfx103x_i8(const char* gcn) {
     return gfx_arch_is(gcn, "gfx1030") || gfx_arch_is(gcn, "gfx1031") || gfx_arch_is(gcn, "gfx1032");
 }
 
+/// AMD Vega 20 (Instinct MI50 / MI60 / Radeon VII, gfx906): has native v_dot4_i32_i8 and no matrix cores.
+inline bool gfx_arch_is_gfx906(const char* gcn) {
+    return gfx_arch_is(gcn, "gfx906");
+}
+
 /// STRATA_EXPERT_I8 read as a state: 1 = on (any non-empty text that does not start with '0'), 0 = off (starts with '0'), -1 = not set (null or empty).
 inline int i8_switch_parse(const char* text) {
     return text == nullptr || text[0] == '\0' ? -1 : (text[0] == '0' ? 0 : 1);
@@ -59,8 +73,8 @@ inline int i8_switch_parse(const char* text) {
 /// i8_switch_parse's answer; a value the user set (0 or 1) is kept, an unset switch reads as 1 in such a build.  "Default on" is not "forced": see i8_order_allows.
 inline int i8_switch_effective(int state, bool mmq_free) { return state == -1 && mmq_free ? 1 : state; }
 
-/// Does the build / card class alone (switch not set) take the int8 kernels: the RDNA2 class, or any card in a build without MMQ.
-inline bool i8_expert_class_default(int state, const char* gcn, bool mmq_free = false) { return state == -1 && (mmq_free || gfx_arch_is_gfx103x_i8(gcn)); }
+/// Does the build / card class alone (switch not set) take the int8 kernels: the RDNA2 class, gfx906, or any card in a build without MMQ.
+inline bool i8_expert_class_default(int state, const char* gcn, bool mmq_free = false) { return state == -1 && (mmq_free || gfx_arch_is_gfx103x_i8(gcn) || gfx_arch_is_gfx906(gcn)); }
 
 /// The order of the prompt-expert paths for one layer of one chunk: the fused kernels (a long chunk on a layer they cover) and the staged group entry (a short chunk, the fused kernels'
 /// entry) come first, the int8 kernels take what is left, the FP16 path what even they do not cover.  This holds for a value the user set too (STRATA_EXPERT_I8=1 asks for the int8 kernels

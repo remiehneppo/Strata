@@ -1,9 +1,5 @@
-// Opt-in HIP smoke test for the rocBLAS solution table of the prompt path's FP16-out GEMMs (gfx103x); it needs
-// STRATA_ROCBLAS_TUNING (SKIP otherwise).  It checks that the table loads for this device and rocBLAS build, and that
-// Gemm's FP16 path (set_f16_io, the route the table serves) matches an FP32-out hipBLASEx reference on the table's
-// first two shapes, at their token bucket and at a smaller odd T that resolves to the same row.  Like the hipBLASLt
-// test it does not check that rocBLAS ran the table's solution: an id the library refuses falls back to the default
-// kernel and the test still passes; STRATA_ROCBLAS_VERBOSE=1 prints the "tuned_launches=... fallbacks=..." summary.
+// Check the tuned FP16-input GEMMs against hipBLAS with a second random seed.
+// FP32 rows require exact output. Test an adjacent size on the fallback path too.
 #include <cuda_runtime.h>
 #include <hip/hip_fp16.h>
 #include <hipblas/hipblas.h>
@@ -60,7 +56,7 @@ uint16_t f16_bits(float value) {
 // against hipBLASEx with FP32 out.  The FP16 route rounds its outputs to FP16 (that is the measured, accepted cost of
 // prompt_f16(), docs/AMD_HIP.md): the tolerance is a few FP16 ulps of the largest output.
 bool run_case(strata::prefill::Gemm& gemm, hipblasHandle_t blas, hipStream_t stream, int t, int n, int k, int ldy,
-              int output_offset, uint32_t seed) {
+              int output_offset, uint32_t seed, bool fp32) {
     std::mt19937 rng(seed);
     std::uniform_real_distribution<float> dist(-0.25f, 0.25f);
     const size_t x_count = (size_t) t * k, w_count = (size_t) n * k;
@@ -114,7 +110,8 @@ bool run_case(strata::prefill::Gemm& gemm, hipblasHandle_t blas, hipStream_t str
     }
     const double relative_l2 = std::sqrt(diff2 / std::max(ref2, 1e-300));
     const double ulp = std::ldexp(1.0, (int) std::floor(std::log2(std::max(max_ref, 1e-30))) - 10);
-    const bool passed = relative_l2 <= 2e-3 && max_abs <= 4.0 * ulp;
+    const bool passed = fp32 ? std::memcmp(got.data(), ref.data(), output_count * sizeof(float)) == 0
+                             : relative_l2 <= 2e-3 && max_abs <= 4.0 * ulp;
     std::printf("case T=%d N=%d K=%d ldy=%d output_offset=%d relative_l2=%.3g max_abs=%.3g (4 ulp = %.3g) %s\n", t, n, k,
                 ldy, output_offset, relative_l2, max_abs, 4.0 * ulp, passed ? "PASS" : "FAIL");
     return passed;
@@ -128,11 +125,6 @@ int main() {
         std::fprintf(stderr, "SKIP: set STRATA_ROCBLAS_TUNING to a tuning table (or the tools/hip directory) for this GPU and rocBLAS build\n");
         return 77;
     }
-    if (!strata::prefill::prompt_f16()) {
-        std::fprintf(stderr, "SKIP: the FP16 prompt GEMMs (prompt_f16) are off on this device; the table serves that route only\n");
-        return 77;
-    }
-
     int device = 0;
     HIP_CHECK(hipGetDevice(&device));
     hipDeviceProp_t properties{};
@@ -174,7 +166,8 @@ int main() {
             HIP_CHECK(hipStreamDestroy(stream));
             return 2;
         }
-        gemm.set_f16_io(true);
+        const bool fp32 = !strata::prefill::prompt_f16();
+        gemm.set_f16_io(!fp32);
         hipblasHandle_t blas = nullptr;
         HIPBLAS_CHECK(hipblasCreate(&blas));
         HIPBLAS_CHECK(hipblasSetStream(blas, stream));
@@ -182,25 +175,36 @@ int main() {
         // the table's first two distinct shapes: at their bucket (an exact row) and at a smaller odd T (the closest
         // row, a non-tile-multiple tail), the second with the output inside a larger buffer
         std::vector<const strata::prefill::rocblas_tuning::Row*> picked;
+        using Output = strata::prefill::rocblas_tuning::OutputType;
+        const auto output = fp32 ? Output::f32 : Output::f16;
         for (const auto& row : table.rows()) {
-            if (!row.tuned) continue;
+            if (!row.tuned || row.output != output) continue;
             bool seen = false;
             for (const auto* p : picked) seen = seen || (p->n == row.n && p->k == row.k && p->ldy == row.ldy);
-            if (!seen) picked.push_back(&row);
+            if (fp32 || !seen) picked.push_back(&row);
             if (picked.size() == 2) break;
         }
         uint32_t seed = 201;
         for (const auto* row : picked) {
-            ok &= run_case(gemm, blas, stream, row->t_bucket, row->n, row->k, row->ldy, 0, seed++);
-            ok &= run_case(gemm, blas, stream, std::max(1, row->t_bucket - 37), row->n, row->k, row->ldy, 7, seed++);
+            const auto* selected = table.closest(row->n, row->k, row->ldy, row->t_bucket, output);
+            ok &= selected == row;
+            if (fp32) {
+                const int tail = std::max(1, row->t_bucket - 37);
+                const auto* fallback = table.closest(row->n, row->k, row->ldy, tail, Output::f32);
+                ok &= !fallback || fallback->t_bucket == tail;
+            }
+            ok &= run_case(gemm, blas, stream, row->t_bucket, row->n, row->k, row->ldy, 0, seed++, fp32);
+            ok &= run_case(gemm, blas, stream, std::max(1, row->t_bucket - 37), row->n, row->k, row->ldy, 7, seed++, fp32);
             cases += 2;
         }
         HIPBLAS_CHECK(hipblasDestroy(blas));
     }
     HIP_CHECK(hipStreamDestroy(stream));
-    std::printf("smoke test: %d cases on the first %zu shapes of the table's %zu rows; %s\n", cases,
-                std::min<size_t>(2, table.rows().size()), table.rows().size(),
-                ok ? "outputs match hipBLASEx within FP16 rounding (solution ids are not verified; see STRATA_ROCBLAS_VERBOSE)"
-                   : "FAILED");
+    if (!cases) {
+        std::fprintf(stderr, "SKIP: no tuned row for this output type\n");
+        return 77;
+    }
+    std::printf("smoke test: %d cases, %s (see STRATA_ROCBLAS_VERBOSE for launch counts)\n",
+                cases, ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }

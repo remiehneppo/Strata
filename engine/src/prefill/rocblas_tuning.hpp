@@ -1,4 +1,4 @@
-// src/prefill/rocblas_tuning.hpp - the rocBLAS solution table of the prompt path's FP16-out GEMMs (HIP, gfx103x).
+// src/prefill/rocblas_tuning.hpp - the rocBLAS solution table of the prompt path's FP16-input GEMMs (HIP).
 //
 // rocBLAS picks a kernel per GEMM shape from its own table, and on gfx1030 that pick is up to 6x slower than the best
 // kernel the library holds for the same shape (N=10240 K=2560 below T=1152: tools/hip/tune_rocblas.cpp).  A table
@@ -19,12 +19,15 @@
 
 namespace strata::prefill::rocblas_tuning {
 
+enum class OutputType { f16, f32 };
+
 struct Row {
     int n = 0;
     int k = 0;
     int ldy = 0;
     int t_bucket = 0;
     bool tuned = false;   // false: the default kernel measured best at this bucket (the row bounds its neighbours' reach)
+    OutputType output = OutputType::f16;  // f32o rows require an exact token count
     int solution = 0;     // rocBLAS solution indices can be negative
 };
 
@@ -69,10 +72,11 @@ public:
             std::string type, solution, extra;
             Row parsed;
             if (!(row >> type >> parsed.n >> parsed.k >> parsed.ldy >> parsed.t_bucket >> solution) || (row >> extra) ||
-                type != "f16o" || parsed.n <= 0 || parsed.k <= 0 || parsed.ldy < parsed.n || parsed.t_bucket <= 0) {
+                (type != "f16o" && type != "f32o") || parsed.n <= 0 || parsed.k <= 0 || parsed.ldy < parsed.n || parsed.t_bucket <= 0) {
                 err = "invalid rocBLAS tuning row at line " + std::to_string(line_number);
                 return false;
             }
+            parsed.output = type == "f32o" ? OutputType::f32 : OutputType::f16;
             if (solution != "default") {
                 char* end = nullptr;
                 const long value = std::strtol(solution.c_str(), &end, 10);
@@ -84,7 +88,7 @@ public:
                 parsed.solution = (int) value;
             }
             for (const auto& existing : rows_) {
-                if (existing.n == parsed.n && existing.k == parsed.k && existing.ldy == parsed.ldy &&
+                if (existing.output == parsed.output && existing.n == parsed.n && existing.k == parsed.k && existing.ldy == parsed.ldy &&
                     existing.t_bucket == parsed.t_bucket) {
                     err = "duplicate rocBLAS tuning key at line " + std::to_string(line_number);
                     return false;
@@ -102,10 +106,11 @@ public:
     /// The row of this shape whose token bucket is nearest to t (the smaller bucket on a tie); null when the shape
     /// has no row at all (never measured).  A `default` row says the default kernel measured best there, so a tuned
     /// neighbour's solution reaches no further than halfway to it.
-    const Row* closest(int n, int k, int ldy, int t) const {
+    const Row* closest(int n, int k, int ldy, int t, OutputType output = OutputType::f16) const {
         const Row* best = nullptr;
         int64_t best_distance = std::numeric_limits<int64_t>::max();
         for (const auto& row : rows_) {
+            if (row.output != output || (output == OutputType::f32 && row.t_bucket != t)) continue;
             if (row.n != n || row.k != k || row.ldy != ldy) continue;
             const int64_t distance = row.t_bucket >= t ? int64_t(row.t_bucket) - t : int64_t(t) - row.t_bucket;
             if (distance < best_distance || (distance == best_distance && row.t_bucket < best->t_bucket)) {
